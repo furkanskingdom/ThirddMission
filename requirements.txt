@@ -1,0 +1,27 @@
+# Task 3: Cross-Modal Object Matching — Bağımlılıklar
+# Kurulum: pip install -r requirements.txt
+
+# ── Temel ──────────────────────────────────────────────────────────────────
+numpy>=1.24
+opencv-python>=4.8
+
+# ── PyTorch (CUDA için uygun sürümü seç) ───────────────────────────────────
+# RTX 4060 → CUDA 12.x için:
+# pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+# Offline kurulum için lokal .whl dosyaları kullanın.
+torch>=2.0
+torchvision>=0.15
+
+# ── ALIKED + LightGlue ─────────────────────────────────────────────────────
+# GitHub'dan offline kurulum:
+# git clone https://github.com/cvg/LightGlue && cd LightGlue && pip install -e .
+lightglue
+
+# ── DINOv2 (torch.hub üzerinden, önbellek kontrolü) ───────────────────────
+# Ağırlıklar ilk çalıştırmada indirilir; sonraki çalıştırmalarda önbellekten okunur.
+# Offline mod için: torch.hub.load(..., source='local')
+# Paket: timm (DINOv2 bağımlılığı)
+timm>=0.9
+
+# ── Asenkron & Yardımcılar ────────────────────────────────────────────────
+asyncio-throttle>=1.0  # İsteğe bağlı — hız sınırlama için
