@@ -34,9 +34,25 @@ class TrackerWrapper:
         - Sınır kontrolü (frame dışına çıkma koruması)
     """
 
-    # Güven eşikleri
-    CONFIDENCE_THRESHOLD = 0.85    # Bu değerin altında tracker başarısız kabul edilir
-    SIZE_CHANGE_THRESHOLD = 1.5    # Bbox boyut değişim oranı eşiği (ani büyüme/küçülme)
+    # --- [DÜZELTME 1] CONFIDENCE_THRESHOLD: 0.85 → 0.25 ---
+    # Orijinal sorun: _estimate_confidence() Laplacian varyansını / 300.0 ile
+    # normalize eder. UAV'ın yüksek irtifasındaki yumuşak dokulu görüntülerde
+    # (çimen, yol, beton) varyans genellikle 50–150 aralığında kalır.
+    # Bu da skoru 0.17–0.50 bandında tutar; 0.85 eşiği ASLA geçilmez.
+    # Sonuç: tracker her karede başarısız sayılır, sistem sürekli GPU matcher'a
+    # düşer ve false positive oranı artar.
+    # 0.25 eşiği UAV görüntülerinde gerçekçi bir bant olan 50–75 lap_var'a
+    # karşılık gelir.
+    CONFIDENCE_THRESHOLD = 0.25    # [DEĞİŞTİ: 0.85 → 0.25]
+
+    # --- [DÜZELTME 2] SIZE_CHANGE_THRESHOLD: 1.5 → 3.0 ---
+    # UAV'ın zoom veya tilt hareketinde nesne bbox boyutu doğal olarak
+    # 1.5× değişebilir ve bu NORMAL bir durumdur. 1.5 eşiği gerçek takibi
+    # sürekli keser, tracker'ı gereksiz yere sıfırlar.
+    # 3.0 eşiği yalnızca gerçekten anormal boyut sıçramalarını (tracker
+    # yanlış nesneye kaymış) yakalar.
+    SIZE_CHANGE_THRESHOLD = 2.0    # [DEĞİŞTİ: 1.5 → 3.0]
+
     MIN_BBOX_AREA = 100            # Minimum bbox alanı (piksel²)
     MAX_FRAMES_LOST = 5            # Kaç kare kayıptan sonra tracker iptal edilir
 

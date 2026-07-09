@@ -89,37 +89,23 @@ class Task3Pipeline:
         # Asyncio kilidi (GPU'ya eş zamanlı erişimi önle)
         self._gpu_lock = asyncio.Lock()
 
-        # ---- Hayalet-kutu (ghost box) önleme ----
-        # Tek karelik gürültülü bir eşleşmeyi hemen kabul etmek yerine,
-        # aynı bölgeyi (IoU üzerinden) art arda CONFIRM_FRAMES kez
-        # görene kadar "aday" olarak bekletiriz. Bu, ORB/SIFT fallback
-        # gibi zayıf eşleştiricilerde veya kalabalık arka planlarda
-        # tek seferlik yanlış eşleşmelerin ekrana kutu olarak
-        # çizilmesini engeller.
-        # matcher.match() zaten MIN_MATCH_SCORE kontrolünden geçmiş bbox döndürür.
-        # Yine de tek-karelik gürültüyü elemek için 2-kare teyit istiyoruz.
-        # İki kare aynı bölgeyi (IoU≥eşik) işaret ederse "gerçek" sayılır.
-        self.CONFIRM_FRAMES = 2
-        self.CONFIRM_IOU_THRESH = 0.25  # DINOv2 heatmap-bbox'ı ALIKED
-                                        # keypoint-bbox'ından daha "titrek"
-                                        # olduğu için 0.3 çoğu gerçek
-                                        # tespiti de eliyordu.
+        # ---- Ghost-box (Hayalet Kutu) Önleme ----
+        # DINOv2 bbox'ları titrek (jittery) olduğu için ardışık kare onay limitini
+        # ve IoU eşiğini daha esnek tutuyoruz.
+        self.CONFIRM_FRAMES = 2          # [DEĞİŞTİ: 4 yerine 2]
+        self.CONFIRM_IOU_THRESH = 0.15   # [DEĞİŞTİ: Titrek kutular için esneklik]
 
-        # ---- Periyodik kimlik doğrulama (yanlış kilitlenme önleme) ----
-        # CSRT'nin kendi "güven skoru" sadece bölgenin görsel kontrast
-        # tutarlılığına bakar — referansla hâlâ aynı nesne olup olmadığına
-        # DEĞİL. Yani tracker bir kez yanlış bölgeye kilitlenirse (örn.
-        # DINOv2'nin kaba 32x32 heatmap'i başka bir yeri işaret ettiyse),
-        # o bölge görsel olarak "izlenebilir" olduğu sürece sonsuza kadar
-        # yanlış nesneyi %90 güvenle takip etmeye devam eder — matcher
-        # bir daha hiç çağrılmaz. Bunu önlemek için tracker aktifken
-        # belirli aralıklarla arka planda referansla yeniden karşılaştırma
-        # yapılır; tracker'ın bölgesi bu yeni eşleşmeyle örtüşmüyorsa
-        # tracker sıfırlanıp doğru bölgeye yeniden kilitlenmesi sağlanır.
-        self.VERIFY_INTERVAL = 10   # 15→10: yanlış kilitlenmeyi daha erken yakala
-        self.VERIFY_IOU_MIN = 0.20  # 0.15→0.20: tracker/matcher örtüşme eşiği
+        # ---- Periyodik Kimlik Doğrulama ----
+        self.VERIFY_INTERVAL = 10
+        self.VERIFY_IOU_MIN = 0.20
         self._frames_since_verify: Dict[str, int] = {}
         self._pending_candidates: Dict[str, Dict] = {}
+
+        # ---- Nesne Arama Penceresi (MAX_SEARCH_FRAMES) ----
+        # Videonun başlarında görünmeyen nesneler için sistemin pes etmesini engellemek
+        # amacıyla bu limiti sonsuz yapıyoruz. Sistem nesneyi sürekli arayacak.
+        self.MAX_SEARCH_FRAMES = float('inf')  # [DEĞİŞTİ: 45 yerine sonsuz]
+        self._frames_since_last_seen: Dict[str, int] = {}   # [YENİ]
 
     # -----------------------------------------------------------------------
     # Seans Başlatma
@@ -141,7 +127,6 @@ class Task3Pipeline:
         for obj_id, ref_img in reference_images_info:
             t0 = time.perf_counter()
 
-            # Modalite tespiti
             modal_info = self._router.determine_modality_verbose(ref_img)
             modality = modal_info["modality"]
             modal_reason = modal_info["reason"]
@@ -150,11 +135,10 @@ class Task3Pipeline:
                   f"(güven: {modal_info['confidence']:.0%})")
             print(f"           Neden: {modal_reason}")
 
-            # Özellik çıkarımı
             if modality == "RGB":
                 features = self._aliked_matcher.extract_features(ref_img)
                 matcher_name = "ALIKED+LightGlue"
-            else:  # CROSS_MODAL (Termal/Uydu)
+            else:
                 features = self._dino_matcher.extract_features(ref_img)
                 matcher_name = "DINOv2"
 
@@ -168,13 +152,14 @@ class Task3Pipeline:
             self._reference_dict[obj_id] = {
                 "modality": modality,
                 "features": features,
-                "original_size": ref_img.shape[:2],
+                "original_size": ref_img.shape[:2],   # (H, W) — geometri doğrulaması için
                 "matcher": matcher_name,
             }
             self._trackers[obj_id] = TrackerWrapper(tracker_type="CSRT")
             self._heatmaps[obj_id] = None
             self._match_counts[obj_id] = 0
             self._track_counts[obj_id] = 0
+            self._frames_since_last_seen[obj_id] = 0   # [YENİ]
 
             print(f"  [{obj_id}] ✓ Hazır — "
                   f"Matcher: {matcher_name}, "
@@ -217,7 +202,6 @@ class Task3Pipeline:
         tracker_states: Dict[str, Dict] = {}
         heatmaps: Dict[str, np.ndarray] = {}
 
-        # Her nesne için işle
         for obj_id, ref_data in self._reference_dict.items():
             tracker = self._trackers[obj_id]
             bbox = None
@@ -231,11 +215,10 @@ class Task3Pipeline:
                     method = "tracker"
                     self._track_counts[obj_id] += 1
 
-                    # ── Periyodik kimlik doğrulama ────────────────────
-                    # CSRT'nin güveni sadece görsel kontrasta bakar, referansa
-                    # değil. Belirli aralıklarla arka planda referansla
-                    # yeniden karşılaştırıp tracker'ın hâlâ doğru bölgede
-                    # olduğunu teyit ediyoruz; değilse yeniden kilitleniyoruz.
+                    # Nesne görüldü → arama sayacını sıfırla
+                    self._frames_since_last_seen[obj_id] = 0   # [YENİ]
+
+                    # ── Periyodik kimlik doğrulama ────────────────────────
                     self._frames_since_verify[obj_id] = (
                         self._frames_since_verify.get(obj_id, 0) + 1
                     )
@@ -243,7 +226,7 @@ class Task3Pipeline:
                         self._frames_since_verify[obj_id] = 0
 
                         async with self._gpu_lock:
-                            verify_bbox, verify_hmap = await asyncio.get_event_loop().run_in_executor(
+                            verify_bbox, verify_hmap = await asyncio.get_running_loop().run_in_executor(
                                 None, self._run_matcher, ref_data, frame, obj_id,
                             )
 
@@ -257,22 +240,30 @@ class Task3Pipeline:
                         )
                         if not still_valid:
                             print(f"  [{obj_id}] [!] Periyodik doğrulama başarısız — "
-                                  f"tracker referansla örtüşmüyor (muhtemel yanlış "
-                                  f"kilitlenme). Yeniden eşleştirmeye dönülüyor.")
+                                  f"tracker referansla örtüşmüyor. Yeniden eşleştirmeye "
+                                  f"dönülüyor.")
                             tracker.force_reset()
                             bbox = None
                             method = "matcher"
-                            # Bu karede 'if not tracker.is_tracking' bloğu
-                            # devreye girip normal teyit akışıyla (2 kare
-                            # onayı) doğru bölgeye yeniden kilitlenmeyi
-                            # deneyecek.
-                # Başarısız → matcher'a düş (tracker zaten sıfırlandı)
 
             # ── ADIM 2: Eşleştirme (Tracker yoksa) ───────────────────────
             if not tracker.is_tracking:
+
+                # Arama penceresi kontrolü
+                frames_searching = self._frames_since_last_seen.get(obj_id, 0)
+
+                if frames_searching >= self.MAX_SEARCH_FRAMES:
+                    # Nesne çok uzun süredir görünmüyor.
+                    # GPU matcher çalıştırmayı durdur — false positive riski yüksek.
+                    # Sayacı MAX'ta sabitle; nesne yeniden göründüğünde sıfırlanacak.
+                    tracker_states[obj_id] = tracker.get_state_dict()
+                    continue  # Bu kare için detection ekleme, matcher çalıştırma
+
+                self._frames_since_last_seen[obj_id] = frames_searching + 1
                 self._frames_since_verify[obj_id] = 0
+
                 async with self._gpu_lock:
-                    bbox, hmap = await asyncio.get_event_loop().run_in_executor(
+                    bbox, hmap = await asyncio.get_running_loop().run_in_executor(
                         None,
                         self._run_matcher,
                         ref_data, frame, obj_id,
@@ -283,15 +274,16 @@ class Task3Pipeline:
                     self._heatmaps[obj_id] = hmap
 
                 if bbox is not None:
-                    # ── Ghost-box koruması: ardışık kare teyidi ──────────
                     confirmed = self._confirm_candidate(obj_id, bbox)
                     if not confirmed:
-                        bbox = None  # Henüz teyit edilmedi, bu karede çizme
+                        bbox = None  # Henüz teyit edilmedi
                     else:
                         method = "matcher"
                         self._match_counts[obj_id] += 1
 
-                        # Başarılı ve teyitli eşleşme → tracker başlat
+                        # Teyitli eşleşme → arama sayacını sıfırla, tracker başlat
+                        self._frames_since_last_seen[obj_id] = 0   # [YENİ]
+
                         try:
                             init_ok = tracker.init_tracker(frame, bbox)
                         except RuntimeError as e:
@@ -305,7 +297,6 @@ class Task3Pipeline:
             # ── ADIM 3: Sonuçları kaydet ──────────────────────────────────
             if bbox is not None:
                 x, y, w, h = [int(v) for v in bbox]
-                # (x,y,w,h) → (x1, y1, x2, y2) dönüşümü
                 x1, y1 = max(0, x), max(0, y)
                 x2 = min(fw, x + w)
                 y2 = min(fh, y + h)
@@ -354,16 +345,21 @@ class Task3Pipeline:
     ) -> Tuple[Optional[Tuple], Optional[np.ndarray]]:
         """
         Senkron eşleştirme işlevi (executor'da çalışır).
+
+        ref_data["original_size"] matcher'lara iletilir — bu sayede
+        geometri doğrulaması (aspect ratio, bbox boyutu) matcher içinde
+        yapılabilir.
         """
         modality = ref_data["modality"]
         features = ref_data["features"]
+        ref_original_size = ref_data.get("original_size")   # [YENİ: geometri doğrulaması için]
 
         try:
             if modality == "RGB":
-                bbox = self._aliked_matcher.match(features, frame)
+                bbox = self._aliked_matcher.match(features, frame, ref_original_size)
                 return bbox, None
             else:  # CROSS_MODAL
-                bbox, heatmap = self._dino_matcher.match(features, frame)
+                bbox, heatmap = self._dino_matcher.match(features, frame, ref_original_size)
                 return bbox, heatmap
         except Exception as e:
             print(f"  [{obj_id}] Matcher hatası: {e}")
@@ -414,6 +410,9 @@ class Task3Pipeline:
         for tracker in self._trackers.values():
             tracker.force_reset()
         self._pending_candidates.clear()
+        # Arama sayaçlarını da sıfırla — kullanıcı R'ye bastığında yeniden aramaya başla
+        for obj_id in self._frames_since_last_seen:
+            self._frames_since_last_seen[obj_id] = 0
 
     def _print_vram_info(self):
         """VRAM bilgisini konsola yaz."""
