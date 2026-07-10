@@ -18,7 +18,7 @@ import numpy as np
 
 from utils.modality_router import ModalityRouter
 from utils.tracker_wrapper import TrackerWrapper
-from models.matchers import ALIKEDMatcher, DINOv2Matcher
+from models.matchers import ALIKEDMatcher, DINOv2Matcher, TemplateMatcher
 
 
 class Task3Pipeline:
@@ -40,6 +40,7 @@ class Task3Pipeline:
         resize_target: int = 640,
         matcher_backend: str = "lightglue",
         weights_dir: str = "./weights",
+        modality_override: Optional[str] = None,
     ):
         # Cihaz seç
         if device == "auto":
@@ -53,6 +54,8 @@ class Task3Pipeline:
 
         self.resize_target = resize_target
         self.weights_dir = weights_dir
+        # Modalite override — None ise otomatik tespit, "RGB" veya "CROSS_MODAL" ise zorla
+        self._modality_override = modality_override
 
         print(f"\n[PIPELINE] Cihaz: {self.device.upper()}")
         self._print_vram_info()
@@ -68,6 +71,9 @@ class Task3Pipeline:
         self._dino_matcher = DINOv2Matcher(
             device=self.device,
             weights_dir=weights_dir,
+        )
+        self._template_matcher = TemplateMatcher(
+            device=self.device,
         )
 
         load_time = time.perf_counter() - t0
@@ -90,10 +96,11 @@ class Task3Pipeline:
         self._gpu_lock = asyncio.Lock()
 
         # ---- Ghost-box (Hayalet Kutu) Önleme ----
-        # DINOv2 bbox'ları titrek (jittery) olduğu için ardışık kare onay limitini
-        # ve IoU eşiğini daha esnek tutuyoruz.
-        self.CONFIRM_FRAMES = 2          # [DEĞİŞTİ: 4 yerine 2]
-        self.CONFIRM_IOU_THRESH = 0.15   # [DEĞİŞTİ: Titrek kutular için esneklik]
+        # Teyit parametreleri — orijinal 2/0.25'ten biraz yukarı
+        # 3 kare: ekstra 1 kare false positive için anlamlı bariyer
+        # 0.30 IoU: 0.25'ten hafifçe yukarı, ama 0.40 gibi agresif değil
+        self.CONFIRM_FRAMES = 3
+        self.CONFIRM_IOU_THRESH = 0.30
 
         # ---- Periyodik Kimlik Doğrulama ----
         self.VERIFY_INTERVAL = 10
@@ -101,10 +108,25 @@ class Task3Pipeline:
         self._frames_since_verify: Dict[str, int] = {}
         self._pending_candidates: Dict[str, Dict] = {}
 
-        # ---- Nesne Arama Penceresi (MAX_SEARCH_FRAMES) ----
-        # Videonun başlarında görünmeyen nesneler için sistemin pes etmesini engellemek
-        # amacıyla bu limiti sonsuz yapıyoruz. Sistem nesneyi sürekli arayacak.
-        self.MAX_SEARCH_FRAMES = float('inf')  # [DEĞİŞTİ: 45 yerine sonsuz]
+        # ---- [DÜZELTME 8] Nesne Arama Penceresi (MAX_SEARCH_FRAMES) ----
+        #
+        # Sorun: Nesne kadrajdan çıktığında sistem sürekli eşleştirme yapıyor
+        # ve eninde sonunda çimen/kaldırım gibi benzer dokulu bir yüzeye
+        # "yapışıyordu". Bu false positive'in kökü: matcher'ın "nesne yok"
+        # diyecek zamanı veya sınırı yoktu.
+        #
+        # Çözüm: Tracker kaybedildikten sonra en fazla MAX_SEARCH_FRAMES kare
+        # boyunca GPU matcher çalışır. Bu süre dolduğunda matcher durdurulur
+        # ve nesne "absent" (yok) olarak işaretlenir. Nesne yeniden görünürse
+        # sayaç otomatik sıfırlanır.
+        #
+        # 7.5 FPS'de 45 kare ≈ 6 saniye → nesne 6 saniye içinde geri dönmezse
+        # sistem aramayı bırakır, false positive riski ortadan kalkar.
+        # MAX_SEARCH_FRAMES = 99999: pratikte sinırsız arama.
+        # Nesne videonun herhangi bir anında kadraja girebilir;
+        # aramayı durdurmak false negative uretir. False positive kontrolu
+        # matcher eslikleri ve CONFIRM mekanizmasına birakiliyor.
+        self.MAX_SEARCH_FRAMES = 99999       # [DUZELTİLDİ: 45 → sinırsız]
         self._frames_since_last_seen: Dict[str, int] = {}   # [YENİ]
 
     # -----------------------------------------------------------------------
@@ -128,16 +150,27 @@ class Task3Pipeline:
             t0 = time.perf_counter()
 
             modal_info = self._router.determine_modality_verbose(ref_img)
-            modality = modal_info["modality"]
-            modal_reason = modal_info["reason"]
 
-            print(f"  [{obj_id}] Modalite: {modality} "
-                  f"(güven: {modal_info['confidence']:.0%})")
-            print(f"           Neden: {modal_reason}")
+            if self._modality_override is not None:
+                modality = self._modality_override
+                modal_reason = f"CLI override ({self._modality_override})"
+                modal_conf = 1.0
+                print(f"  [{obj_id}] Modalite: {modality} (OVERRIDE — otomatik tespit atlandı)")
+                print(f"           Tespit sonucu: {modal_info['modality']} "
+                      f"({modal_info['confidence']:.0%}, '{modal_info['reason']}')")
+            else:
+                modality = modal_info["modality"]
+                modal_reason = modal_info["reason"]
+                print(f"  [{obj_id}] Modalite: {modality} "
+                      f"(güven: {modal_info['confidence']:.0%})")
+                print(f"           Neden: {modal_reason}")
 
             if modality == "RGB":
                 features = self._aliked_matcher.extract_features(ref_img)
                 matcher_name = "ALIKED+LightGlue"
+            elif modality == "TEMPLATE":
+                features = self._template_matcher.extract_features(ref_img)
+                matcher_name = "TemplateMatcher"
             else:
                 features = self._dino_matcher.extract_features(ref_img)
                 matcher_name = "DINOv2"
@@ -249,7 +282,8 @@ class Task3Pipeline:
             # ── ADIM 2: Eşleştirme (Tracker yoksa) ───────────────────────
             if not tracker.is_tracking:
 
-                # Arama penceresi kontrolü
+                # --- [DÜZELTME 8 devamı] Arama penceresi kontrolü ---
+                # Nesne kaybolduğundan bu yana kaç kare geçti?
                 frames_searching = self._frames_since_last_seen.get(obj_id, 0)
 
                 if frames_searching >= self.MAX_SEARCH_FRAMES:
@@ -358,6 +392,9 @@ class Task3Pipeline:
             if modality == "RGB":
                 bbox = self._aliked_matcher.match(features, frame, ref_original_size)
                 return bbox, None
+            elif modality == "TEMPLATE":
+                bbox = self._template_matcher.match(features, frame, ref_original_size)
+                return bbox, None
             else:  # CROSS_MODAL
                 bbox, heatmap = self._dino_matcher.match(features, frame, ref_original_size)
                 return bbox, heatmap
@@ -375,6 +412,11 @@ class Task3Pipeline:
         Aynı obj_id için önceki adayla IoU >= eşik ise sayaç artar.
         Sayaç CONFIRM_FRAMES'e ulaşınca kutu "gerçek" kabul edilir.
         Farklı bir bölge gelirse sayaç sıfırlanır (yeni aday olarak başlar).
+
+        [DÜZELTME 7 devamı]
+        CONFIRM_FRAMES=3 ve CONFIRM_IOU_THRESH=0.30 kombinasyonu:
+        Gerçek dama tahtası → bbox tutarlı, 3 kare boyunca 0.30 IoU geçer
+        Yanlış yüzey → bbox gürültülü, IoU tutarsız → geçemez
         """
         prev = self._pending_candidates.get(obj_id)
 

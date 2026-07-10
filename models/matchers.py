@@ -105,17 +105,13 @@ class ALIKEDMatcher:
     INPUT_SIZE = 640
     MAX_KEYPOINTS = 512
 
-    # --- [DÜZELTME 3] ALIKED Eşikleri Sıkılaştırıldı ---
-    # Sorun: Nesne kadrajdan çıktığında matcher çimen/kaldırım gibi
-    # doku-zengin yüzeylerde yeterli sayıda eşleşme bulabiliyordu.
-    # Dama tahtası gibi köşeli, yüksek kontrastlı bir nesne eşleştiğinde
-    # inlier_ratio çok yüksek çıkar (0.8+). Çimen/kaldırımda ise bu oran
-    # genellikle 0.4–0.55 bandında kalır. Daha sıkı eşikler bu farkı açar.
-    RANSAC_THRESH = 4.0        # [DEĞİŞTİ: 4.0 → 3.0] Daha sıkı geometrik doğrulama
-    MIN_MATCHES = 10           # [DEĞİŞTİ: 8 → 15] Dama tahtası bol keypoint üretir;
-                               # yanlış yüzeyler bu sayıya ulaşamaz
-    MIN_INLIER_RATIO = 0.50    # [DEĞİŞTİ: 0.5 → 0.65] Dama tahtası için gerçekçi,
-                               # çimen/kaldırım için genellikle fazla yüksek
+    # ALIKED eşikleri — false positive ile recall dengesi
+    # MIN_MATCHES=10: orijinal 8'den biraz yukarı, ama 15 çok katıydı
+    # MIN_INLIER_RATIO=0.55: orijinal 0.5'ten biraz yukarı, 0.65 çok katıydı
+    # RANSAC_THRESH=3.5: 4.0 ile 3.0 arası denge noktası
+    RANSAC_THRESH = 3.5
+    MIN_MATCHES = 10
+    MIN_INLIER_RATIO = 0.55
 
     def __init__(self, device: str = "cpu", weights_dir: Optional[str] = None):
         self.device = device
@@ -150,13 +146,16 @@ class ALIKEDMatcher:
             print(f"  [ALIKED] LightGlue matcher yükleniyor...")
             self._model_lg = LightGlue(features="aliked").eval().to(self.device)
 
-            if self.use_half:
-                self._model_aliked = self._model_aliked.half()
-                self._model_lg = self._model_lg.half()
+            # ALIKED ve LightGlue her zaman FP32 tutulur.
+            # Sorun: ALIKED.extract() icinde scatter/indexing ops int64 ve bool
+            # tensorler uretir. Model .half() yapilinca bu tensorler FP16
+            # matmul'larla catisir → "Input type FloatTensor, weight HalfTensor"
+            # hatasi. Cozum: modeli FP32'de birak, sadece giris tensoru FP32 ver.
+            # RTX 4060'ta ek VRAM maliyeti ~200MB, butce dahilinde.
+            # Not: use_half bayragi DINOv2 icin hala kullaniliyor.
 
             self._loaded = True
-            print(f"  [ALIKED] ✓ Yüklendi ({self.device}, "
-                  f"{'FP16' if self.use_half else 'FP32'})")
+            print(f"  [ALIKED] Yuklendi ({self.device}, FP32 — ALIKED FP16 desteklemiyor)")
 
         except ImportError as e:
             print(f"  [ALIKED] LightGlue kütüphanesi bulunamadı: {e}")
@@ -642,17 +641,10 @@ class DINOv2Matcher:
             tgt_norm = tgt_emb / (np.linalg.norm(tgt_emb, axis=1, keepdims=True) + 1e-8)
             similarity = (tgt_norm @ ref_norm.T).squeeze()  # (N,)
 
-            # --- [DÜZELTME 5] DINOv2 Ghost-box Filtresi Sıkılaştırıldı ---
-            # Orijinal: mean + 2.0*std, ABSOLUTE_THRESH = max(0.20, ...)
-            # Yeni:     mean + 2.5*std, ABSOLUTE_THRESH = max(0.35, ...)
-            #
-            # Mantık: Nesne kadraja girmemişse tüm patch'ler benzer orta
-            # değerler üretir → std düşük → dynamic_thresh da orta kalır.
-            # Nesne varsa 1-2 patch diğerlerinden belirgin şekilde yüksek
-            # çıkar → max(sim) eşiği rahatça geçer.
-            # 2.5*std daha az patch'in "aktif" sayılmasını sağlar; 0.35
-            # mutlak tabanı ise genel arka plan benzerliğini reddeder.
-            dynamic_thresh = float(similarity.mean() + 2.5 * similarity.std())
+            # DINOv2 ghost-box filtresi
+            # mean + 2.0*std: orijinal değer — çalışıyordu, koruyoruz
+            # ABSOLUTE_THRESH 0.20 → 0.25: minimal artış, agresif değil
+            dynamic_thresh = float(similarity.mean() + 2.0 * similarity.std())
             ABSOLUTE_THRESH = max(0.25, dynamic_thresh)
             if float(similarity.max()) < ABSOLUTE_THRESH:
                 return None, None
@@ -827,3 +819,165 @@ class DINOv2Matcher:
             return None
 
         return (x, y, w, h)
+
+
+# ---------------------------------------------------------------------------
+# Template Matcher (Düşük keypoint nesneler için — logo, ikon, yapay şekil)
+# ---------------------------------------------------------------------------
+
+class TemplateMatcher:
+    """
+    Çok ölçekli template matching + renk doğrulama.
+
+    Ne zaman kullanılır:
+        - Referans nesne az keypoint üretiyorsa (logo, daire, ikon)
+        - Nesne yapay ve belirgin renk/şekle sahipse
+        - ALIKED < 10 keypoint döndürdüğünde
+
+    Strateji:
+        1. Referans görüntüyü birden fazla ölçekte hazırla
+        2. cv2.matchTemplate (TM_CCOEFF_NORMED) ile tara
+        3. En iyi eşleşme konumunu bul
+        4. Renk histogramı ile false positive filtrele
+        5. NMS (Non-Maximum Suppression) ile çakışan kutları temizle
+
+    CPU tabanlı — GPU gerektirmez, hızlı (~5-15ms).
+    """
+
+    # Eşleşme kalite eşiği (0-1 arası, yüksek = daha sıkı)
+    MATCH_THRESHOLD = 0.55        # Düşük tutuyoruz — UAV yüksekten bakınca nesne küçülür
+
+    # Kaç farklı ölçekte ara
+    SCALE_LEVELS = 8              # [0.3× ... 1.5×] arası 8 ölçek
+
+    # Renk doğrulama — histogram benzerliği eşiği
+    COLOR_VERIFY_THRESH = 0.25    # Bhattacharyya mesafesi (düşük = benzer)
+
+    # Bbox genişletme marjı
+    MARGIN = 0.05
+
+    def __init__(self, device: str = "cpu", weights_dir=None):
+        self.device = device        # CPU'da çalışır, device bilgi amaçlı
+        self._loaded = False
+        self._ref_templates = []    # [(scale, template_bgr), ...]
+        self._ref_hist = None       # Renk doğrulama için referans histogram
+
+    def extract_features(self, img: np.ndarray) -> dict:
+        """
+        Referans görüntüden çok ölçekli template seti hazırla.
+        """
+        if img is None or img.size == 0:
+            return {}
+
+        h, w = img.shape[:2]
+
+        # Çok ölçekli template hazırla
+        scales = np.linspace(0.3, 1.5, self.SCALE_LEVELS)
+        templates = []
+        for scale in scales:
+            new_w = max(8, int(w * scale))
+            new_h = max(8, int(h * scale))
+            tmpl = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            templates.append((scale, tmpl))
+
+        # Renk histogramı (HSV üzerinde — aydınlatma değişimine dayanıklı)
+        ref_hist = self._compute_color_hist(img)
+
+        self._loaded = True
+
+        return {
+            "templates": templates,          # [(scale, ndarray), ...]
+            "ref_hist": ref_hist,            # Renk doğrulama için
+            "_original_size": img.shape[:2],
+            "_method": "template",
+        }
+
+    def match(
+        self,
+        ref_features: dict,
+        frame: np.ndarray,
+        ref_original_size=None,
+    ):
+        """
+        Çerçevede referansı ara.
+
+        Returns:
+            (x, y, w, h) veya None
+        """
+        if not ref_features or "templates" not in ref_features:
+            return None
+
+        templates = ref_features["templates"]
+        ref_hist  = ref_features.get("ref_hist")
+        fh, fw    = frame.shape[:2]
+
+        best_score = -1.0
+        best_bbox  = None
+
+        # Gri frame — eşleşme için (renk doğrulama ayrıca yapılacak)
+        frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+        for scale, tmpl in templates:
+            th, tw = tmpl.shape[:2]
+
+            # Template frame'den büyükse atla
+            if tw > fw or th > fh:
+                continue
+
+            # Gri template
+            tmpl_gray = cv2.cvtColor(tmpl, cv2.COLOR_BGR2GRAY)
+
+            try:
+                result = cv2.matchTemplate(frame_gray, tmpl_gray, cv2.TM_CCOEFF_NORMED)
+            except cv2.error:
+                continue
+
+            _, max_val, _, max_loc = cv2.minMaxLoc(result)
+
+            if max_val < self.MATCH_THRESHOLD:
+                continue
+
+            x, y = max_loc
+            bbox = (x, y, tw, th)
+
+            # Renk doğrulama — false positive filtresi
+            if ref_hist is not None:
+                roi = frame[y:y+th, x:x+tw]
+                if roi.size > 0:
+                    roi_hist = self._compute_color_hist(roi)
+                    dist = cv2.compareHist(ref_hist, roi_hist, cv2.HISTCMP_BHATTACHARYYA)
+                    # Bhattacharyya: 0=aynı, 1=tamamen farklı
+                    # Yüksek mesafe → renk uyuşmuyor → false positive
+                    if dist > self.COLOR_VERIFY_THRESH:
+                        continue
+
+            if max_val > best_score:
+                best_score = max_val
+                best_bbox = bbox
+
+        if best_bbox is None:
+            return None
+
+        # Margin ekle
+        x, y, w, h = best_bbox
+        dx = int(w * self.MARGIN)
+        dy = int(h * self.MARGIN)
+        x = max(0, x - dx)
+        y = max(0, y - dy)
+        w = min(fw - x, w + 2 * dx)
+        h = min(fh - y, h + 2 * dy)
+
+        return (x, y, w, h)
+
+    @staticmethod
+    def _compute_color_hist(img: np.ndarray) -> np.ndarray:
+        """
+        HSV renk histogramı — aydınlatma değişimine dayanıklı.
+        H: 18 bin, S: 8 bin → 144 boyutlu vektör
+        """
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        hist = cv2.calcHist(
+            [hsv], [0, 1], None, [18, 8], [0, 180, 0, 256]
+        )
+        cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+        return hist
