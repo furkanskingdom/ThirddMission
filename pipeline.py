@@ -266,6 +266,12 @@ class Task3Pipeline:
                         if verify_hmap is not None:
                             heatmaps[obj_id] = verify_hmap
                             self._heatmaps[obj_id] = verify_hmap
+                        iou_val = self._iou(bbox, verify_bbox) if verify_bbox is not None else -1.0
+                        print(f"  [DEBUG][{obj_id}] frame={frame_id} "
+                              f"tracker_bbox={bbox} "
+                              f"verify_bbox={verify_bbox} "
+                              f"IoU={iou_val:.3f} "
+                              f"(min_required={self.VERIFY_IOU_MIN})")
 
                         still_valid = (
                             verify_bbox is not None

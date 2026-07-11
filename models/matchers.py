@@ -36,16 +36,11 @@ def bgr_to_tensor(
     device: str = "cpu",
     half: bool = False,
 ) -> "torch.Tensor":
-    """
-    BGR numpy görüntüsünü normalize edilmiş CHW tensörüne çevirir.
-    Returns:
-        Tensor: (1, C, H, W), float32 veya float16
-    """
     img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     img_resized = cv2.resize(img_rgb, (size, size), interpolation=cv2.INTER_LINEAR)
 
     tensor = torch.from_numpy(img_resized.astype(np.float32) / 255.0)
-    tensor = tensor.permute(2, 0, 1).unsqueeze(0)  # (1, 3, H, W)
+    tensor = tensor.permute(2, 0, 1).unsqueeze(0)
 
     if half:
         tensor = tensor.half()
@@ -58,22 +53,16 @@ def bgr_to_grayscale_tensor(
     device: str = "cpu",
     half: bool = False,
 ) -> "torch.Tensor":
-    """Gri tonlamalı tensor (ALIKED için)."""
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     resized = cv2.resize(gray, (size, size), interpolation=cv2.INTER_LINEAR)
     tensor = torch.from_numpy(resized.astype(np.float32) / 255.0)
-    tensor = tensor.unsqueeze(0).unsqueeze(0)  # (1, 1, H, W)
+    tensor = tensor.unsqueeze(0).unsqueeze(0)
     if half:
         tensor = tensor.half()
     return tensor.to(device)
 
 
-# ---------------------------------------------------------------------------
-# Mock Matcher (PyTorch olmadığında)
-# ---------------------------------------------------------------------------
-
 class MockMatcher:
-    """PyTorch yokken çalışan placeholder."""
     def __init__(self, name: str):
         self.name = name
         print(f"  [MOCK] {name} — PyTorch olmadan simüle ediliyor.")
@@ -95,20 +84,11 @@ class MockMatcher:
 class ALIKEDMatcher:
     """
     RGB görüntüler için ALIKED keypoint + LightGlue eşleştirici.
-
-    VRAM stratejisi:
-        - FP16 çıkarım
-        - 640×640 giriş (yerine tam çözünürlük değil)
-        - torch.no_grad() + torch.cuda.amp.autocast()
     """
 
     INPUT_SIZE = 640
     MAX_KEYPOINTS = 512
 
-    # ALIKED eşikleri — false positive ile recall dengesi
-    # MIN_MATCHES=10: orijinal 8'den biraz yukarı, ama 15 çok katıydı
-    # MIN_INLIER_RATIO=0.55: orijinal 0.5'ten biraz yukarı, 0.65 çok katıydı
-    # RANSAC_THRESH=3.5: 4.0 ile 3.0 arası denge noktası
     RANSAC_THRESH = 3.5
     MIN_MATCHES = 10
     MIN_INLIER_RATIO = 0.55
@@ -124,7 +104,6 @@ class ALIKEDMatcher:
         self._load_models()
 
     def _load_models(self):
-        """Modelleri yükle (offline)."""
         if not TORCH_AVAILABLE:
             print("  [ALIKED] PyTorch yok → Mock mod")
             return
@@ -146,14 +125,6 @@ class ALIKEDMatcher:
             print(f"  [ALIKED] LightGlue matcher yükleniyor...")
             self._model_lg = LightGlue(features="aliked").eval().to(self.device)
 
-            # ALIKED ve LightGlue her zaman FP32 tutulur.
-            # Sorun: ALIKED.extract() icinde scatter/indexing ops int64 ve bool
-            # tensorler uretir. Model .half() yapilinca bu tensorler FP16
-            # matmul'larla catisir → "Input type FloatTensor, weight HalfTensor"
-            # hatasi. Cozum: modeli FP32'de birak, sadece giris tensoru FP32 ver.
-            # RTX 4060'ta ek VRAM maliyeti ~200MB, butce dahilinde.
-            # Not: use_half bayragi DINOv2 icin hala kullaniliyor.
-
             self._loaded = True
             print(f"  [ALIKED] Yuklendi ({self.device}, FP32 — ALIKED FP16 desteklemiyor)")
 
@@ -166,7 +137,6 @@ class ALIKEDMatcher:
             self._load_orb_fallback()
 
     def _load_orb_fallback(self):
-        """LightGlue yoksa ORB+BFMatcher ile fallback."""
         self._orb = cv2.ORB_create(nfeatures=self.MAX_KEYPOINTS)
         self._bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
         self._loaded = True
@@ -174,7 +144,6 @@ class ALIKEDMatcher:
         print("  [ALIKED] → ORB+BFMatcher fallback aktif.")
 
     def extract_features(self, img: np.ndarray) -> Dict:
-        """Referans görüntüden özellik çıkar (seans başında bir kez)."""
         if not self._loaded:
             return {}
 
@@ -210,17 +179,6 @@ class ALIKEDMatcher:
         frame: np.ndarray,
         ref_original_size: Optional[Tuple[int, int]] = None,
     ) -> Optional[Tuple[int, int, int, int]]:
-        """
-        Referans özelliklerini hedef kareyle eşleştir.
-
-        Args:
-            ref_features: extract_features() çıktısı
-            frame: Hedef kare (BGR)
-            ref_original_size: (H, W) — bbox geometri doğrulaması için
-
-        Returns:
-            (x, y, w, h) bbox veya None
-        """
         if not self._loaded or not ref_features:
             return None
 
@@ -266,8 +224,8 @@ class ALIKEDMatcher:
                         f"LightGlue çağrısı başarısız (her iki API de denendi): {_api_error}"
                     )
 
-            kp0 = ref_feats_gpu["keypoints"][0].float().cpu().numpy()  # (M, 2)
-            kp1 = tgt_feats["keypoints"][0].float().cpu().numpy()       # (K, 2)
+            kp0 = ref_feats_gpu["keypoints"][0].float().cpu().numpy()
+            kp1 = tgt_feats["keypoints"][0].float().cpu().numpy()
 
             if "matches0" in matches_out:
                 m0 = matches_out["matches0"][0].cpu().numpy()
@@ -319,9 +277,6 @@ class ALIKEDMatcher:
 
             bbox = self._points_to_bbox(inliers, fw, fh)
 
-            # --- [DÜZELTME 4] Bbox Geometri Doğrulaması ---
-            # Referans nesnenin aspect ratio'su bilindiğinde, matcher'ın döndürdüğü
-            # bbox bu oranla uyuşmuyorsa büyük ihtimalle yanlış bir bölgedir.
             if bbox is not None and ref_original_size is not None:
                 if not self._validate_bbox_geometry(bbox, ref_original_size, fw, fh):
                     return None
@@ -342,44 +297,28 @@ class ALIKEDMatcher:
         frame_w: int,
         frame_h: int,
     ) -> bool:
-        """
-        Bbox'ın referans nesneyle geometrik uyumunu kontrol et.
-
-        Kontroller:
-          1. Aspect ratio: referansın ±%100 toleransı (UAV zoom değişimine göre)
-          2. Boyut: frame'in %0.5'inden küçük veya %60'ından büyük olamaz
-
-        Returns:
-            True → bbox mantıklı, kullan
-            False → bbox geometrik açıdan uyumsuz, reddet
-        """
         x, y, w, h = bbox
         if w <= 0 or h <= 0:
             return False
 
         ref_h, ref_w = ref_original_size
         if ref_h <= 0 or ref_w <= 0:
-            return True  # Referans boyutu bilinmiyorsa doğrulamayı atla
+            return True
 
         ref_aspect = ref_w / ref_h
         bbox_aspect = w / h
 
-        # Aspect ratio toleransı: referansın 0.33× ile 3.0× arasında
-        # (geniş tolerans — UAV'ın perspektif açısı bbox'ı deforme edebilir)
         if not (ref_aspect * 0.33 < bbox_aspect < ref_aspect * 3.0):
             return False
 
-        # Boyut makullük kontrolü
         area = w * h
         frame_area = frame_w * frame_h
-        if area < frame_area * 0.005:   # Frame'in %0.5'inden küçük → şüpheli
+        if area < frame_area * 0.005:
             return False
-        if area > frame_area * 0.60:    # Frame'in %60'ından büyük → şüpheli
+        if area > frame_area * 0.60:
             return False
 
         return True
-
-    # --- ORB Fallback ---
 
     def _extract_orb(self, img: np.ndarray) -> Dict:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -456,7 +395,6 @@ class ALIKEDMatcher:
         frame_h: int,
         margin: float = 0.05,
     ) -> Tuple[int, int, int, int]:
-        """Nokta kümesinden (x, y, w, h) bbox hesapla."""
         x_min, y_min = pts[:, 0].min(), pts[:, 1].min()
         x_max, y_max = pts[:, 0].max(), pts[:, 1].max()
 
@@ -473,20 +411,22 @@ class ALIKEDMatcher:
 
 # ---------------------------------------------------------------------------
 # DINOv2 Matcher (Cross-Modal: Termal/Uydu → RGB)
+#
+# [DÜZELTME - Descriptor Kirliliği + Periyodik Doku False Positive]
+# İki yeni mekanizma eklendi:
+#   1. Foreground-ağırlıklı referans vektörü (extract_features)
+#      Eskiden TÜM patch'ler (arka plan dahil) düz ortalanıyordu. Artık
+#      kenar halkası "muhtemel arka plan" kabul edilip, ona benzeyen
+#      patch'lerin ağırlığı düşürülüyor.
+#   2. Peak-to-second-peak belirsizlik testi (match)
+#      Gerçek nesne heatmap'te tek net bir tepe üretir. Homojen/periyodik
+#      dokularda (çim, kaldırım) birden fazla yarı-eşit tepe oluşur —
+#      bu durumda eşleşme reddedilir.
 # ---------------------------------------------------------------------------
 
 class DINOv2Matcher:
     """
     Farklı-modal eşleştirme için DINOv2-ViTS14 yoğun özellik eşleştiricisi.
-
-    Strateji:
-        1. Referans görüntüyü patch embedding'e çevir
-        2. Hedef kareyi patch embedding'e çevir
-        3. Cosine Similarity ısı haritası oluştur
-        4. Yüksek-aktivasyon bölgesinden bbox çıkar
-
-    VRAM: ~1.2GB (FP16 ViT-S)
-    Hız: ~80-120ms @ 448×448 (RTX 4060)
     """
 
     INPUT_SIZE = 448
@@ -495,18 +435,25 @@ class DINOv2Matcher:
     MIN_REGION_AREA = 0.01
     MIN_INLIER_RATIO = 0.5
 
+    # [YENİ] Peak / second-peak oranı bu değerin altındaysa heatmap
+    # "belirsiz" kabul edilir → homojen/periyodik doku ihtimali yüksek → reddet.
+    MIN_PEAK_RATIO = 1.15
+
+    # [YENİ] Referans crop'unun kenarından içeri doğru bu oranda bir halka
+    # "muhtemelen arka plan" kabul edilir.
+    BACKGROUND_RING_FRACTION = 0.125
+
     def __init__(self, device: str = "cpu", weights_dir: Optional[str] = None):
         self.device = device
         self.use_half = (device == "cuda")
         self._model = None
         self._loaded = False
         self._weights_dir = Path(weights_dir) if weights_dir else Path("./weights")
-        self._n_patches = self.INPUT_SIZE // self.PATCH_SIZE  # 32
+        self._n_patches = self.INPUT_SIZE // self.PATCH_SIZE
 
         self._load_model()
 
     def _load_model(self):
-        """DINOv2 ViT-S/14 yükle."""
         if not TORCH_AVAILABLE:
             print("  [DINOv2] PyTorch yok → Mock mod")
             return
@@ -554,7 +501,6 @@ class DINOv2Matcher:
             self._load_sift_fallback()
 
     def _load_sift_fallback(self):
-        """DINOv2 yoksa SIFT tabanlı fallback."""
         self._sift = cv2.SIFT_create(nfeatures=1000)
         self._bf = cv2.BFMatcher(cv2.NORM_L2, crossCheck=False)
         self._loaded = True
@@ -562,7 +508,7 @@ class DINOv2Matcher:
         print("  [DINOv2] → SIFT fallback aktif.")
 
     def extract_features(self, img: np.ndarray) -> Dict:
-        """Referans görüntüden DINOv2 patch embedding çıkar."""
+        """Referans görüntüden DINOv2 patch embedding çıkar (foreground-ağırlıklı)."""
         if not self._loaded:
             return {}
 
@@ -586,12 +532,38 @@ class DINOv2Matcher:
                 else:
                     out = self._model.forward_features(img_t)
 
-            patch_tokens = out["x_norm_patchtokens"]  # (1, 1024, 384)
-            feats_np = patch_tokens[0].float().cpu().numpy()  # (1024, 384)
+            patch_tokens = out["x_norm_patchtokens"]  # (1, N, 384)
+            feats_np = patch_tokens[0].float().cpu().numpy()  # (N, 384)
+
+            n = self._n_patches
+
+            # --- [YENİ] Foreground-ağırlıklı referans vektörü ---
+            grid = feats_np.reshape(n, n, -1)
+            border_w = max(1, int(n * self.BACKGROUND_RING_FRACTION))
+
+            border_mask = np.ones((n, n), dtype=bool)
+            if 2 * border_w < n:
+                border_mask[border_w:-border_w, border_w:-border_w] = False
+
+            bg_patches = grid[border_mask]
+            if len(bg_patches) > 0:
+                bg_vec = bg_patches.mean(axis=0, keepdims=True)
+                bg_norm = bg_vec / (np.linalg.norm(bg_vec, axis=1, keepdims=True) + 1e-8)
+
+                patch_norm = feats_np / (np.linalg.norm(feats_np, axis=1, keepdims=True) + 1e-8)
+                bg_similarity = (patch_norm @ bg_norm.T).squeeze()
+
+                fg_weight = np.clip(1.0 - bg_similarity, 0.05, None)
+                fg_weight = fg_weight / (fg_weight.sum() + 1e-8)
+
+                ref_vec_purified = (feats_np * fg_weight[:, None]).sum(axis=0, keepdims=True)
+            else:
+                ref_vec_purified = feats_np.mean(axis=0, keepdims=True)
 
             return {
                 "patch_embeddings": feats_np,
-                "n_patches": self._n_patches,
+                "ref_vec_purified": ref_vec_purified,   # [YENİ]
+                "n_patches": n,
                 "_original_size": img.shape[:2],
                 "_input_size": self.INPUT_SIZE,
             }
@@ -612,8 +584,7 @@ class DINOv2Matcher:
         """
         Cross-modal eşleştirme.
         Returns:
-            (bbox, heatmap) → bbox: (x, y, w, h) veya None
-                              heatmap: [0,1] float array veya None
+            (bbox, heatmap)
         """
         if not self._loaded or not ref_features:
             return None, None
@@ -632,29 +603,57 @@ class DINOv2Matcher:
             if not tgt_features or "patch_embeddings" not in tgt_features:
                 return None, None
 
-            ref_emb = ref_features["patch_embeddings"]  # (N, D)
-            tgt_emb = tgt_features["patch_embeddings"]  # (N, D)
+            # [DEĞİŞTİ] Düz ortalama yerine foreground-ağırlıklı vektör
+            ref_vec = ref_features.get("ref_vec_purified")
+            if ref_vec is None:
+                ref_vec = ref_features["patch_embeddings"].mean(axis=0, keepdims=True)
 
-            ref_vec = ref_emb.mean(axis=0, keepdims=True)  # (1, D)
+            tgt_emb = tgt_features["patch_embeddings"]
 
             ref_norm = ref_vec / (np.linalg.norm(ref_vec, axis=1, keepdims=True) + 1e-8)
             tgt_norm = tgt_emb / (np.linalg.norm(tgt_emb, axis=1, keepdims=True) + 1e-8)
-            similarity = (tgt_norm @ ref_norm.T).squeeze()  # (N,)
+            similarity = (tgt_norm @ ref_norm.T).squeeze()
 
-            # DINOv2 ghost-box filtresi
-            # mean + 2.0*std: orijinal değer — çalışıyordu, koruyoruz
-            # ABSOLUTE_THRESH 0.20 → 0.25: minimal artış, agresif değil
             dynamic_thresh = float(similarity.mean() + 2.0 * similarity.std())
             ABSOLUTE_THRESH = max(0.25, dynamic_thresh)
-            if float(similarity.max()) < ABSOLUTE_THRESH:
+
+            n = self._n_patches
+            heatmap = similarity.reshape(n, n)
+
+            # --- [YENİ] Peak-to-second-peak belirsizlik testi ---
+            peak_idx = int(np.argmax(heatmap))
+            py, px = divmod(peak_idx, n)
+            peak_val = float(heatmap[py, px])
+
+            radius = max(1, n // 8)
+            suppressed = heatmap.copy()
+            y0, y1 = max(0, py - radius), min(n, py + radius + 1)
+            x0, x1 = max(0, px - radius), min(n, px + radius + 1)
+            suppressed[y0:y1, x0:x1] = -1.0
+            second_peak_val = float(suppressed.max())
+
+            peak_ratio = (peak_val / second_peak_val) if second_peak_val > 1e-6 else float("inf")
+
+            print(f"  [DEBUG][DINOv2] sim_max={peak_val:.3f} "
+                  f"sim_mean={float(similarity.mean()):.3f} "
+                  f"sim_std={float(similarity.std()):.3f} "
+                  f"thresh_used={ABSOLUTE_THRESH:.3f} "
+                  f"second_peak={second_peak_val:.3f} "
+                  f"peak_ratio={peak_ratio:.3f} "
+                  f"(min_required={self.MIN_PEAK_RATIO})")
+
+            if peak_val < ABSOLUTE_THRESH:
                 return None, None
 
-            n = self._n_patches  # 32
-            heatmap = similarity.reshape(n, n)  # (32, 32)
+            # [YENİ] Belirsiz heatmap → homojen/periyodik doku → reddet
+            if peak_ratio < self.MIN_PEAK_RATIO:
+                print(f"  [DINOv2] Belirsiz eşleşme (peak_ratio={peak_ratio:.3f} < "
+                      f"{self.MIN_PEAK_RATIO}) — muhtemelen homojen doku "
+                      f"(çim/kaldırım). Reddedildi.")
+                return None, None
 
             bbox = self._heatmap_to_bbox(heatmap, fw, fh)
 
-            # --- [DÜZELTME 6] DINOv2 Bbox Geometri Doğrulaması ---
             if bbox is not None and ref_original_size is not None:
                 if not self._validate_bbox_geometry(bbox, ref_original_size, fw, fh):
                     bbox = None
@@ -680,11 +679,6 @@ class DINOv2Matcher:
         frame_w: int,
         frame_h: int,
     ) -> bool:
-        """
-        DINOv2 heatmap'ten gelen bbox'ın referansla geometrik uyumunu kontrol et.
-        DINOv2'nin 32×32 grid kısıtı nedeniyle ALIKED'e göre daha geniş
-        tolerans kullanılır.
-        """
         x, y, w, h = bbox
         if w <= 0 or h <= 0:
             return False
@@ -696,7 +690,6 @@ class DINOv2Matcher:
         ref_aspect = ref_w / ref_h
         bbox_aspect = w / h
 
-        # DINOv2 için daha geniş tolerans (patch kaba çözünürlüklü)
         if not (ref_aspect * 0.25 < bbox_aspect < ref_aspect * 4.0):
             return False
 
@@ -715,10 +708,6 @@ class DINOv2Matcher:
         frame_w: int,
         frame_h: int,
     ) -> Optional[Tuple[int, int, int, int]]:
-        """
-        Similarity heatmap'inden bounding box çıkar.
-        Yöntem: Eşikleme → Bağlı bileşen analizi → En büyük alan
-        """
         hmap_norm = (heatmap - heatmap.min()) / (heatmap.max() - heatmap.min() + 1e-8)
 
         threshold = max(self.SIMILARITY_THRESHOLD,
@@ -755,8 +744,6 @@ class DINOv2Matcher:
                 best_bbox = (x, y, w, h)
 
         return best_bbox
-
-    # --- SIFT Fallback ---
 
     def _extract_sift(self, img: np.ndarray) -> Dict:
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -828,50 +815,25 @@ class DINOv2Matcher:
 class TemplateMatcher:
     """
     Çok ölçekli template matching + renk doğrulama.
-
-    Ne zaman kullanılır:
-        - Referans nesne az keypoint üretiyorsa (logo, daire, ikon)
-        - Nesne yapay ve belirgin renk/şekle sahipse
-        - ALIKED < 10 keypoint döndürdüğünde
-
-    Strateji:
-        1. Referans görüntüyü birden fazla ölçekte hazırla
-        2. cv2.matchTemplate (TM_CCOEFF_NORMED) ile tara
-        3. En iyi eşleşme konumunu bul
-        4. Renk histogramı ile false positive filtrele
-        5. NMS (Non-Maximum Suppression) ile çakışan kutları temizle
-
-    CPU tabanlı — GPU gerektirmez, hızlı (~5-15ms).
     """
 
-    # Eşleşme kalite eşiği (0-1 arası, yüksek = daha sıkı)
-    MATCH_THRESHOLD = 0.55        # Düşük tutuyoruz — UAV yüksekten bakınca nesne küçülür
-
-    # Kaç farklı ölçekte ara
-    SCALE_LEVELS = 8              # [0.3× ... 1.5×] arası 8 ölçek
-
-    # Renk doğrulama — histogram benzerliği eşiği
-    COLOR_VERIFY_THRESH = 0.25    # Bhattacharyya mesafesi (düşük = benzer)
-
-    # Bbox genişletme marjı
+    MATCH_THRESHOLD = 0.55
+    SCALE_LEVELS = 8
+    COLOR_VERIFY_THRESH = 0.25
     MARGIN = 0.05
 
     def __init__(self, device: str = "cpu", weights_dir=None):
-        self.device = device        # CPU'da çalışır, device bilgi amaçlı
+        self.device = device
         self._loaded = False
-        self._ref_templates = []    # [(scale, template_bgr), ...]
-        self._ref_hist = None       # Renk doğrulama için referans histogram
+        self._ref_templates = []
+        self._ref_hist = None
 
     def extract_features(self, img: np.ndarray) -> dict:
-        """
-        Referans görüntüden çok ölçekli template seti hazırla.
-        """
         if img is None or img.size == 0:
             return {}
 
         h, w = img.shape[:2]
 
-        # Çok ölçekli template hazırla
         scales = np.linspace(0.3, 1.5, self.SCALE_LEVELS)
         templates = []
         for scale in scales:
@@ -880,14 +842,13 @@ class TemplateMatcher:
             tmpl = cv2.resize(img, (new_w, new_h), interpolation=cv2.INTER_AREA)
             templates.append((scale, tmpl))
 
-        # Renk histogramı (HSV üzerinde — aydınlatma değişimine dayanıklı)
         ref_hist = self._compute_color_hist(img)
 
         self._loaded = True
 
         return {
-            "templates": templates,          # [(scale, ndarray), ...]
-            "ref_hist": ref_hist,            # Renk doğrulama için
+            "templates": templates,
+            "ref_hist": ref_hist,
             "_original_size": img.shape[:2],
             "_method": "template",
         }
@@ -898,12 +859,6 @@ class TemplateMatcher:
         frame: np.ndarray,
         ref_original_size=None,
     ):
-        """
-        Çerçevede referansı ara.
-
-        Returns:
-            (x, y, w, h) veya None
-        """
         if not ref_features or "templates" not in ref_features:
             return None
 
@@ -914,17 +869,14 @@ class TemplateMatcher:
         best_score = -1.0
         best_bbox  = None
 
-        # Gri frame — eşleşme için (renk doğrulama ayrıca yapılacak)
         frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
         for scale, tmpl in templates:
             th, tw = tmpl.shape[:2]
 
-            # Template frame'den büyükse atla
             if tw > fw or th > fh:
                 continue
 
-            # Gri template
             tmpl_gray = cv2.cvtColor(tmpl, cv2.COLOR_BGR2GRAY)
 
             try:
@@ -940,14 +892,11 @@ class TemplateMatcher:
             x, y = max_loc
             bbox = (x, y, tw, th)
 
-            # Renk doğrulama — false positive filtresi
             if ref_hist is not None:
                 roi = frame[y:y+th, x:x+tw]
                 if roi.size > 0:
                     roi_hist = self._compute_color_hist(roi)
                     dist = cv2.compareHist(ref_hist, roi_hist, cv2.HISTCMP_BHATTACHARYYA)
-                    # Bhattacharyya: 0=aynı, 1=tamamen farklı
-                    # Yüksek mesafe → renk uyuşmuyor → false positive
                     if dist > self.COLOR_VERIFY_THRESH:
                         continue
 
@@ -958,7 +907,6 @@ class TemplateMatcher:
         if best_bbox is None:
             return None
 
-        # Margin ekle
         x, y, w, h = best_bbox
         dx = int(w * self.MARGIN)
         dy = int(h * self.MARGIN)
@@ -971,10 +919,6 @@ class TemplateMatcher:
 
     @staticmethod
     def _compute_color_hist(img: np.ndarray) -> np.ndarray:
-        """
-        HSV renk histogramı — aydınlatma değişimine dayanıklı.
-        H: 18 bin, S: 8 bin → 144 boyutlu vektör
-        """
         hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
         hist = cv2.calcHist(
             [hsv], [0, 1], None, [18, 8], [0, 180, 0, 256]
